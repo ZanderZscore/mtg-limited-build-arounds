@@ -1,12 +1,18 @@
 import argparse
 import csv
 import json
+import re
 import time
 from collections import defaultdict
 from itertools import combinations
 from pathlib import Path
 
 import requests
+import numpy as np
+from sklearn.model_selection import GroupKFold
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import PolynomialFeatures, StandardScaler
+from sklearn.linear_model import HuberRegressor
 
 
 CARD_PREFIXES = (
@@ -52,7 +58,7 @@ def normalize_color_context(value: str) -> str | None:
         return None
 
     text = str(value).strip().upper()
-    if not text:
+    if not text or any(c not in COLOR_ORDER for c in text):
         return None
 
     present = {char for char in text if char in COLOR_ORDER}
@@ -106,109 +112,124 @@ def batched(items, size):
         yield items[start:start + size]
 
 
-def fetch_card_type_lines(
-    card_names: set[str],
-    cache_path: Path,
-) -> dict[str, str]:
-    """
-    Resolve card names to Scryfall type lines and cache the results.
-    """
+def normalize_card_name(name: str) -> str:
+    """Normalize punctuation for Scryfall without changing CSV card names."""
+    name = name.strip().replace("…", "...")
+    name = re.sub(r"\s*\.\s*\.\s*\.", "...", name)
+    return name.translate(str.maketrans({"’": "'", "‘": "'", "“": '"', "”": '"'}))
+
+
+def fetch_card_type_lines(card_names: set[str], cache_path: Path) -> dict[str, str]:
+    """Resolve names conservatively; never cache an unvalidated fuzzy match."""
     cache = load_scryfall_cache(cache_path)
+    missing = sorted(name for name in card_names if not cache.get(name))
+    if not missing:
+        return cache
+    print(f"Looking up {len(missing)} uncached card types from Scryfall...")
 
-    missing = sorted(
-        name
-        for name in card_names
-        if name not in cache
-    )
+    def key(name):
+        name = normalize_card_name(name).casefold()
+        return re.sub(r'\s*/+\s*', '//', name)
 
-    if missing:
-        print(
-            f"Looking up {len(missing)} uncached card types "
-            "from Scryfall..."
-        )
+    def aliases(card):
+        names = set()
+        for obj in [card, *(card.get('card_faces') or [])]:
+            for field in ('name', 'printed_name', 'flavor_name'):
+                if obj.get(field):
+                    names.add(key(obj[field]))
+        return names
 
-    session = requests.Session()
-    session.headers.update(SCRYFALL_HEADERS)
+    def type_line(card):
+        parts = [card.get('type_line') or '']
+        parts.extend(face.get('type_line') or '' for face in card.get('card_faces') or [])
+        return ' // '.join(dict.fromkeys(p for p in parts if p))
 
-    unresolved = []
+    def accept(name, card):
+        if key(name) not in aliases(card) or not type_line(card):
+            return False
+        cache[name] = type_line(card)
+        return True
 
-    for batch_number, batch in enumerate(
-        batched(missing, SCRYFALL_BATCH_SIZE),
-        start=1,
-    ):
-        payload = {
-            "identifiers": [
-                {"name": name}
-                for name in batch
-            ]
-        }
+    # Reuse normalized cache entries only when they agree.
+    indexed = defaultdict(set)
+    for name, line in cache.items():
+        if line:
+            indexed[key(name)].add(line)
+    for name in missing:
+        matches = indexed.get(key(name), set())
+        if len(matches) == 1:
+            cache[name] = next(iter(matches))
 
-        response = session.post(
-            SCRYFALL_COLLECTION_URL,
-            json=payload,
-            timeout=30,
-        )
-        response.raise_for_status()
+    with requests.Session() as session:
+        session.headers.update(SCRYFALL_HEADERS)
 
-        result = response.json()
+        def request(method, url, **kwargs):
+            # Conservative pacing for name, collection and search endpoints.
+            for attempt in range(4):
+                time.sleep(0.55)
+                response = session.request(method, url, timeout=30, **kwargs)
+                if response.status_code in (429, 500, 502, 503, 504) and attempt < 3:
+                    try:
+                        delay = float(response.headers.get('Retry-After', 2 ** attempt))
+                    except ValueError:
+                        delay = 2 ** attempt
+                    time.sleep(max(1, delay))
+                    continue
+                if response.status_code == 404:
+                    return None
+                response.raise_for_status()
+                return response.json()
 
-        returned_names = set()
+        # Batch first, then individually recover cards omitted or returned under aliases.
+        for number, batch in enumerate(batched([n for n in missing if not cache.get(n)], SCRYFALL_BATCH_SIZE), 1):
+            result = request('POST', SCRYFALL_COLLECTION_URL, json={'identifiers': [
+                {'name': normalize_card_name(n)} for n in batch]}) or {}
+            for name in batch:
+                matches = {type_line(c) for c in result.get('data', []) if key(name) in aliases(c) and type_line(c)}
+                if len(matches) == 1:
+                    cache[name] = next(iter(matches))
+            save_scryfall_cache(cache_path, cache)
+            print(f'  Scryfall batch {number}: {sum(bool(cache.get(n)) for n in batch)}/{len(batch)} resolved')
 
-        for card in result.get("data", []):
-            requested_name = None
-            card_name = card.get("name")
-
-            if card_name in batch:
-                requested_name = card_name
-
-            if requested_name is None:
-                candidate_names = {card_name}
-
-                for face in card.get("card_faces") or []:
-                    candidate_names.add(face.get("name"))
-
-                for original_name in batch:
-                    if original_name in candidate_names:
-                        requested_name = original_name
-                        break
-
-            if requested_name is None:
+        for name in missing:
+            if cache.get(name):
                 continue
+            lookup = normalize_card_name(name)
+            # Try exact full name and normalized split-card spacing.
+            variants = list(dict.fromkeys([lookup, re.sub(r'\s*/+\s*', ' // ', lookup)]))
+            for variant in variants:
+                card = request('GET', 'https://api.scryfall.com/cards/named', params={'exact': variant})
+                if card and accept(name, card):
+                    break
+            # Search all printings for alternate printed/flavor names or faces.
+            if not cache.get(name):
+                query = '!' + json.dumps(lookup, ensure_ascii=False)
+                result = request('GET', 'https://api.scryfall.com/cards/search', params={'q': query, 'unique': 'prints', 'include_variations': 'true'})
+                candidates = []
+                while result:
+                    candidates.extend(result.get('data', []))
+                    if not result.get('has_more'):
+                        break
+                    url = result.get('next_page', '')
+                    if not url.startswith('https://api.scryfall.com/'):
+                        break
+                    result = request('GET', url)
+                matches = {type_line(c) for c in candidates if key(name) in aliases(c) and type_line(c)}
+                if len(matches) == 1:
+                    cache[name] = next(iter(matches))
+            # Fuzzy is discovery only: require a matching verified alias, not similarity.
+            if not cache.get(name):
+                card = request('GET', 'https://api.scryfall.com/cards/named', params={'fuzzy': lookup})
+                if card and not accept(name, card):
+                    print(f"  Rejected unverified fuzzy match: {name!r} -> {card.get('name')!r}")
+            if cache.get(name):
+                print(f'  Resolved fallback: {name}')
+                save_scryfall_cache(cache_path, cache)
 
-            cache[requested_name] = card.get("type_line", "")
-            returned_names.add(requested_name)
-
-        for item in result.get("not_found", []):
-            name = item.get("name")
-            if name:
-                unresolved.append(name)
-
-        for name in batch:
-            if name not in returned_names and name not in cache:
-                unresolved.append(name)
-
-        save_scryfall_cache(cache_path, cache)
-
-        print(
-            f"  Scryfall batch {batch_number}: "
-            f"{len(returned_names)}/{len(batch)} resolved"
-        )
-
-        time.sleep(SCRYFALL_REQUEST_DELAY_SECONDS)
-
+    save_scryfall_cache(cache_path, cache)
+    unresolved = [n for n in missing if not cache.get(n)]
     if unresolved:
-        unresolved = sorted(set(unresolved))
-        print(
-            f"WARNING: Could not resolve {len(unresolved)} card names. "
-            "They will be kept rather than excluded."
-        )
-
-        for name in unresolved[:20]:
-            print(f"  unresolved: {name}")
-
-        if len(unresolved) > 20:
-            print(f"  ... and {len(unresolved) - 20} more")
-
+        print('WARNING: Unresolved card types; preprocessing will stop: ' + ', '.join(unresolved))
     return cache
 
 
@@ -248,6 +269,10 @@ def collect_card_columns(
         scryfall_cache_path,
     )
 
+    unresolved = sorted(name for name in card_names if not type_lines.get(name))
+    if unresolved:
+        raise ValueError("Unresolved card types; resolve in Scryfall cache before continuing: " + ", ".join(unresolved))
+
     excluded_lands = {
         card_name
         for card_name in card_names
@@ -266,37 +291,52 @@ def collect_card_columns(
     ]
 
 
+def fit_model(rows, contextual=False):
+    """Fit unweighted robust quadratic models with grouped out-of-fold predictions."""
+    if not rows:
+        print("No eligible rows for model.")
+        return
+    features = []
+    targets = []
+    groups = []
+    for row in rows:
+        a, b = sorted((row["card_1_context_win_rate"], row["card_2_context_win_rate"]))
+        features.append([a, b, row["color_context_win_rate"]] if contextual else [a, b])
+        targets.append(row["context_pair_win_rate"])
+        groups.append((row["card_name_1"], row["card_name_2"]))
+    x, y = np.asarray(features), np.asarray(targets)
+    # Integer group IDs avoid numpy interpreting tuples as a 2D array.
+    ids = {g: i for i, g in enumerate(sorted(set(groups)))}
+    g = np.array([ids[k] for k in groups])
+    if len(ids) < 2:
+        print("Fewer than two distinct pairs; no out-of-fold prediction possible.")
+        return
+    pred = np.full(len(rows), np.nan)
+    for train, test in GroupKFold(n_splits=min(5, len(ids))).split(x, y, g):
+        model = make_pipeline(PolynomialFeatures(degree=2, include_bias=False),
+                              StandardScaler(), HuberRegressor(max_iter=2000))
+        model.fit(x[train], y[train])
+        pred[test] = np.clip(model.predict(x[test]), 0, 1)
+    for row, value in zip(rows, pred):
+        row["expected_pair_win_rate"] = float(value)
+        row["model_synergy"] = row["context_pair_win_rate"] - float(value)
+    residual = y - pred
+    print(f"{'Context' if contextual else 'Global'} model: {len(rows):,} observations, "
+          f"OOF MAE={np.mean(abs(residual))*100:.2f} pp, RMSE={np.sqrt(np.mean(residual**2))*100:.2f} pp")
+
+
 def calculate_card_pair_win_rates(
     input_csv: str,
     output_csv: str,
     min_cooccurrences: int = 20,
     scryfall_cache: str | None = None,
 ):
-    """
-    Calculate individual GIH win rates and color-context pair synergy.
+    """Stream game rows, exclude lands, and fit two robust quadratic models.
 
-    Every eligible (card A, card B, main_colors) context is reported
-    separately.
-
-    Adjusted Synergy(A,B | C)
-        = WR(A,B | C)
-          - max(WR(A | C), WR(B | C))
-
-    The value is stored as a decimal:
-        0.03 == +3 percentage points.
-
-    Eligibility:
-        * individual card must have at least min_cooccurrences globally
-        * raw/global pair must have at least min_cooccurrences globally
-        * pair must also have at least min_cooccurrences inside the
-          specific color context
-
-    Output includes symmetric ordered rows:
-        (A, B, WU)
-        (B, A, WU)
-
-    If the same pair appears in WU and WUB with enough games, both
-    contexts are written separately.
+    ALL rows pool games; other rows represent individual main_colors contexts.
+    Both models use grouped out-of-fold predictions and unweighted pair rows.
+    model_synergy is observed minus expected WR, stored as a fraction.
+    Diagonal rows retain individual global GIH rates and counts.
     """
 
     if min_cooccurrences < 1:
@@ -314,6 +354,7 @@ def calculate_card_pair_win_rates(
     card_stats = defaultdict(lambda: [0, 0])
     pair_stats = defaultdict(lambda: [0, 0])
 
+    context_stats = defaultdict(lambda: [0, 0])
     card_context_stats = defaultdict(lambda: [0, 0])
     pair_context_stats = defaultdict(lambda: [0, 0])
 
@@ -356,6 +397,10 @@ def calculate_card_pair_win_rates(
             context = normalize_color_context(
                 row[main_colors_index]
             )
+
+            if context is not None:
+                context_stats[context][0] += 1
+                context_stats[context][1] += won
 
             present_cards = set()
 
@@ -406,141 +451,48 @@ def calculate_card_pair_win_rates(
                 stats[0] += 1
                 stats[1] += won
 
-    fieldnames = [
-        "card_name_1",
-        "card_name_2",
-        "win_rate",
-        "game_count",
-        "color_context",
-        "context_pair_win_rate",
-        "context_pair_game_count",
-        "card_1_context_win_rate",
-        "card_1_context_game_count",
-        "card_2_context_win_rate",
-        "card_2_context_game_count",
-        "stronger_context_card_win_rate",
-        "adjusted_synergy",
-    ]
-
-    with open(
-        output_csv,
-        "w",
-        newline="",
-        encoding="utf-8",
-    ) as f:
-        writer = csv.DictWriter(
-            f,
-            fieldnames=fieldnames,
-        )
+    # Global rows include ALL eligible pairs, even when no single color
+    # context reaches the minimum. Context rows are a separate population.
+    global_rows, context_rows = [], []
+    def make_row(a, b, context, stats, a_stats, b_stats):
+        n, wins = stats
+        an, aw = a_stats
+        bn, bw = b_stats
+        gn, gw = pair_stats[a, b]
+        return dict(card_name_1=a, card_name_2=b, win_rate=gw/gn, game_count=gn,
+                    color_context=context, context_pair_win_rate=wins/n,
+                    context_pair_game_count=n, card_1_context_win_rate=aw/an,
+                    card_2_context_win_rate=bw/bn, card_1_context_game_count=an,
+                    card_2_context_game_count=bn)
+    for (a, b), stats in sorted(pair_stats.items()):
+        if stats[0] >= min_cooccurrences:
+            global_rows.append(make_row(a, b, "ALL", stats, card_stats[a], card_stats[b]))
+    for (c, a, b), stats in sorted(pair_context_stats.items()):
+        if stats[0] >= min_cooccurrences:
+            row = make_row(a, b, c, stats, card_context_stats[c, a], card_context_stats[c, b])
+            cn, cw = context_stats[c]
+            row["color_context_win_rate"] = cw/cn
+            context_rows.append(row)
+    fit_model(global_rows)
+    fit_model(context_rows, contextual=True)
+    fields = ["card_name_1", "card_name_2", "win_rate", "game_count", "color_context",
+              "context_pair_win_rate", "context_pair_game_count", "card_1_context_win_rate",
+              "card_1_context_game_count", "card_2_context_win_rate", "card_2_context_game_count",
+              "color_context_win_rate", "expected_pair_win_rate", "model_synergy"]
+    Path(output_csv).parent.mkdir(parents=True, exist_ok=True)
+    with open(output_csv, "w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=fields)
         writer.writeheader()
-
-        # Diagonal rows: global individual GIH statistics.
-        for card_name in sorted(card_stats):
-            game_count, win_count = card_stats[card_name]
-
-            if game_count < min_cooccurrences:
-                continue
-
-            writer.writerow(
-                {
-                    "card_name_1": card_name,
-                    "card_name_2": card_name,
-                    "win_rate": win_count / game_count,
-                    "game_count": game_count,
-                }
-            )
-
-        # One output row per eligible pair/context.
-        for (
-            context,
-            card_1,
-            card_2,
-        ), (
-            context_pair_games,
-            context_pair_wins,
-        ) in sorted(pair_context_stats.items()):
-
-            if context_pair_games < min_cooccurrences:
-                continue
-
-            global_pair_games, global_pair_wins = pair_stats[
-                (card_1, card_2)
-            ]
-
-            if global_pair_games < min_cooccurrences:
-                continue
-
-            (
-                card_1_context_games,
-                card_1_context_wins,
-            ) = card_context_stats[(context, card_1)]
-
-            (
-                card_2_context_games,
-                card_2_context_wins,
-            ) = card_context_stats[(context, card_2)]
-
-            context_pair_wr = (
-                context_pair_wins / context_pair_games
-            )
-
-            card_1_context_wr = (
-                card_1_context_wins / card_1_context_games
-            )
-
-            card_2_context_wr = (
-                card_2_context_wins / card_2_context_games
-            )
-
-            stronger_context_card_wr = max(
-                card_1_context_wr,
-                card_2_context_wr,
-            )
-
-            adjusted_synergy = (
-                context_pair_wr
-                - stronger_context_card_wr
-            )
-
-            global_pair_wr = (
-                global_pair_wins / global_pair_games
-            )
-
-            common = {
-                "win_rate": global_pair_wr,
-                "game_count": global_pair_games,
-                "color_context": context,
-                "context_pair_win_rate": context_pair_wr,
-                "context_pair_game_count": context_pair_games,
-                "stronger_context_card_win_rate": (
-                    stronger_context_card_wr
-                ),
-                "adjusted_synergy": adjusted_synergy,
-            }
-
-            writer.writerow(
-                {
-                    "card_name_1": card_1,
-                    "card_name_2": card_2,
-                    **common,
-                    "card_1_context_win_rate": card_1_context_wr,
-                    "card_1_context_game_count": card_1_context_games,
-                    "card_2_context_win_rate": card_2_context_wr,
-                    "card_2_context_game_count": card_2_context_games,
-                }
-            )
-
-            writer.writerow(
-                {
-                    "card_name_1": card_2,
-                    "card_name_2": card_1,
-                    **common,
-                    "card_1_context_win_rate": card_2_context_wr,
-                    "card_1_context_game_count": card_2_context_games,
-                    "card_2_context_win_rate": card_1_context_wr,
-                    "card_2_context_game_count": card_1_context_games,
-                }
-            )
+        for card, (n, wins) in sorted(card_stats.items()):
+            if n >= min_cooccurrences:
+                writer.writerow(dict(card_name_1=card, card_name_2=card, win_rate=wins/n, game_count=n))
+        for row in global_rows + context_rows:
+            writer.writerow(row)
+            reverse = dict(row, card_name_1=row["card_name_2"], card_name_2=row["card_name_1"])
+            for suffix in ("context_win_rate", "context_game_count"):
+                reverse[f"card_1_{suffix}"] = row[f"card_2_{suffix}"]
+                reverse[f"card_2_{suffix}"] = row[f"card_1_{suffix}"]
+            writer.writerow(reverse)
 
 
 def main():

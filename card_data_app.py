@@ -32,8 +32,8 @@ ADJUSTED_REQUIRED_COLUMNS = {
     "card_1_context_game_count",
     "card_2_context_win_rate",
     "card_2_context_game_count",
-    "stronger_context_card_win_rate",
-    "adjusted_synergy",
+    "expected_pair_win_rate",
+    "model_synergy",
 }
 
 
@@ -104,8 +104,8 @@ def load_data(
         "card_1_context_game_count",
         "card_2_context_win_rate",
         "card_2_context_game_count",
-        "stronger_context_card_win_rate",
-        "adjusted_synergy",
+        "expected_pair_win_rate",
+        "model_synergy",
     ]
 
     for column in numeric_columns:
@@ -163,10 +163,10 @@ def load_data(
 def calculate_statistics(
     individual: pd.DataFrame,
     pairs: pd.DataFrame,
-    min_adjusted_synergy: float,
+    min_model_synergy: float,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """
-    min_adjusted_synergy is a decimal:
+    min_model_synergy is a decimal:
         0.03 == +3 percentage points.
 
     Only pair/context rows at or above the threshold contribute to:
@@ -215,18 +215,18 @@ def calculate_statistics(
     )
 
     eligible = enriched.dropna(
-        subset=["adjusted_synergy"]
+        subset=["model_synergy"]
     ).copy()
 
     eligible = eligible.loc[
-        eligible["adjusted_synergy"]
-        >= min_adjusted_synergy
+        eligible["model_synergy"]
+        >= min_model_synergy - 1e-12
     ].copy()
 
     def summarize(group: pd.DataFrame) -> pd.Series:
         best = group.sort_values(
             [
-                "adjusted_synergy",
+                "model_synergy",
                 "context_pair_game_count",
                 "card_name_2",
                 "color_context",
@@ -243,8 +243,8 @@ def calculate_statistics(
         # because the same partner may qualify in multiple contexts.
         return pd.Series(
             {
-                "variance": group["adjusted_synergy"].var(ddof=0),
-                "build_around": best["adjusted_synergy"],
+                "variance": group["model_synergy"].var(ddof=0),
+                "build_around": best["model_synergy"],
                 "pair_count": len(group),
                 "unique_partner_count": group["card_name_2"].nunique(),
                 "best_partner": best["card_name_2"],
@@ -438,7 +438,10 @@ def card_grid(
     percent_fields = (
         "Mean WR",
         "Pair WR",
-        "Context Pair WR",
+        "Actual Pair WR",
+        "Expected Pair WR",
+        "Card WR",
+        "Partner WR",
         "Card WR in Context",
         "Partner WR in Context",
         "Stronger Card WR in Context",
@@ -462,7 +465,7 @@ def card_grid(
 
     pp_fields = (
         "Build-Around Potential",
-        "Adjusted Synergy",
+        "Model Synergy",
         "Raw Synergy",
     )
 
@@ -604,7 +607,7 @@ def show_app(
     st.title("MTG Build-Around Explorer")
 
     st.caption(
-        "Individual GIH win rates and per-color-context "
+        "Individual GIH win rates and model-based "
         "card-pair synergy"
     )
 
@@ -618,15 +621,17 @@ def show_app(
 
         st.caption(f"Source: `{selected_csv.name}`")
 
+        use_context = st.toggle("Use color context", value=False, help="Off: pooled games. On: separate main_colors contexts.")
+
         min_synergy_pp = st.number_input(
-            "Minimum Adjusted Synergy (pp)",
+            "Minimum Model Synergy (pp)",
             min_value=-50.0,
             max_value=50.0,
             value=3.0,
             step=0.5,
             help=(
                 "Only pair/color-context rows at or above this "
-                "Adjusted Synergy are shown and used in the "
+                "Model Synergy are shown and used in the "
                 "Build-Around Potential ranking."
             ),
         )
@@ -644,21 +649,8 @@ def show_app(
         st.divider()
         st.markdown("**Definitions**")
 
-        st.caption(
-            "Adjusted Synergy = pair WR inside one main_colors "
-            "context − the higher of the two cards' individual WRs "
-            "inside that same context."
-        )
-
-        st.caption(
-            "Each qualifying main_colors context is reported separately. "
-            "The same partner can therefore appear more than once."
-        )
-
-        st.caption(
-            "Build-Around Potential = the single highest Adjusted "
-            "Synergy score among rows meeting the selected threshold."
-        )
+        st.caption("Model Synergy = observed pair WR minus out-of-fold expected WR from an unweighted robust quadratic model.")
+        st.caption("Build-Around Potential = highest qualifying Model Synergy. Color mode uses individual WRs within each main_colors context and the context's overall WR; global mode pools all games.")
 
     try:
         individual, pairs = load_data(
@@ -679,13 +671,17 @@ def show_app(
         st.error("No individual-card rows found.")
         st.stop()
 
+    if use_context:
+        pairs = pairs.loc[pairs["color_context"].ne("ALL")].copy()
+    else:
+        pairs = pairs.loc[pairs["color_context"].eq("ALL")].copy()
     summary, eligible = calculate_statistics(
         individual,
         pairs,
-        min_adjusted_synergy=min_synergy_pp / 100.0,
+        min_model_synergy=min_synergy_pp / 100.0,
     )
 
-    view = summary.copy()
+    view = summary.loc[summary["pair_count"].gt(0)].copy()
 
     if search:
         view = view.loc[
@@ -698,7 +694,7 @@ def show_app(
         ]
 
     if view.empty:
-        st.info("No cards match the search.")
+        st.info("No cards meet the current synergy threshold and search.")
         return
 
     st.subheader(
@@ -706,7 +702,7 @@ def show_app(
     )
 
     st.caption(
-        f"Only pair/context rows with Adjusted Synergy ≥ "
+        f"Only pair rows with Model Synergy ≥ "
         f"{min_synergy_pp:.1f} pp contribute to this table."
     )
 
@@ -742,7 +738,9 @@ def show_app(
         ]
     ].reset_index(drop=True)
 
-    dataset_key = selected_csv.stem.replace(" ", "_")
+    if not use_context:
+        display = display.drop(columns=["Best Context", "Pair Contexts"])
+    dataset_key = selected_csv.stem.replace(" ", "_") + ("_context" if use_context else "_global")
 
     picked = card_grid(
         display,
@@ -758,6 +756,7 @@ def show_app(
     selected_name = selected_card_from_grid(picked)
 
     if selected_name is None:
+        st.session_state.pop("last_scrolled_pair", None)
         st.info(
             "Select a card above to inspect its qualifying pairings."
         )
@@ -776,7 +775,26 @@ def show_app(
     selected = selected_rows.iloc[0]
 
     st.divider()
+    st.markdown('<div id="pairings-anchor"></div>', unsafe_allow_html=True)
     st.subheader(f"Pairings for {selected_name}")
+    # Only scroll for a new selection, not for unrelated widget reruns.
+    selection_token = (dataset_key, min_synergy_pp, selected_name)
+    if st.session_state.get("last_scrolled_pair") != selection_token:
+        st.session_state["last_scrolled_pair"] = selection_token
+        st.iframe("""<script>
+        try {
+          const doc = window.parent.document;
+          let attempts = 0;
+          const timer = setInterval(() => {
+            const target = doc.getElementById('pairings-anchor');
+            if (target) {
+              target.scrollIntoView({behavior:'smooth', block:'start'});
+              clearInterval(timer);
+            } else if (++attempts >= 20) clearInterval(timer);
+          }, 100);
+        } catch (error) { console.warn('Auto-scroll unavailable', error); }
+        </script>""", height=1)
+
 
     a, b, c = st.columns(3)
 
@@ -812,7 +830,7 @@ def show_app(
 
     detail = detail.sort_values(
         [
-            "adjusted_synergy",
+            "model_synergy",
             "context_pair_game_count",
             "card_name_2",
             "color_context",
@@ -825,59 +843,21 @@ def show_app(
         ],
     )
 
-    detail["Adjusted Synergy"] = (
-        detail["adjusted_synergy"] * 100
-    )
-
-    detail["Raw Synergy"] = (
-        detail["raw_synergy"] * 100
-    )
-
-    detail["Context Pair WR"] = (
-        detail["context_pair_win_rate"] * 100
-    )
-
-    detail["Card WR in Context"] = (
-        detail["card_1_context_win_rate"] * 100
-    )
-
-    detail["Partner WR in Context"] = (
-        detail["card_2_context_win_rate"] * 100
-    )
-
-    detail = detail.rename(
-        columns={
-            "card_name_2": "Paired Card",
-            "color_context": "Color Context",
-            "context_pair_game_count": "Context Pair Games",
-            "game_count": "Games",
-        }
-    )
-
-    st.caption(
-        "The same Paired Card can appear in multiple rows when it "
-        "qualifies in multiple main_colors contexts."
-    )
-
-    card_grid(
-        detail[
-            [
-                "Paired Card",
-                "Adjusted Synergy",
-                "Color Context",
-                "Context Pair WR",
-                "Card WR in Context",
-                "Partner WR in Context",
-                "Context Pair Games",
-            ]
-        ].reset_index(drop=True),
-        name_column="Paired Card",
-        key=(
-            f"pair_grid_{dataset_key}_"
-            f"{selected_name}_{min_synergy_pp:.2f}"
-        ),
-        height=650,
-    )
+    detail["Model Synergy"] = detail["model_synergy"] * 100
+    detail["Actual Pair WR"] = detail["context_pair_win_rate"] * 100
+    detail["Expected Pair WR"] = detail["expected_pair_win_rate"] * 100
+    detail["Card WR"] = detail["card_1_context_win_rate"] * 100
+    detail["Partner WR"] = detail["card_2_context_win_rate"] * 100
+    detail = detail.rename(columns={"card_name_2": "Paired Card", "color_context": "Color Context",
+                                     "context_pair_game_count": "Context Pair Games"})
+    columns = ["Paired Card", "Model Synergy"]
+    if use_context:
+        columns.append("Color Context")
+    columns += ["Actual Pair WR", "Expected Pair WR", "Card WR", "Partner WR", "Context Pair Games"]
+    table = detail[columns].reset_index(drop=True).rename(columns={"Context Pair Games": "Games"})
+    st.caption("Observed minus expected win rate, in percentage points. " +
+               ("Each eligible color context is separate." if use_context else "Games pooled across all colors."))
+    card_grid(table, name_column="Paired Card", key=f"pair_grid_{dataset_key}_{selected_name}_{min_synergy_pp:.2f}", height=650)
 
 
 if __name__ == "__main__":
