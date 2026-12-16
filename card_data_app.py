@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pandas as pd
 import streamlit as st
+import streamlit.components.v1 as components
 from st_aggrid import AgGrid, GridOptionsBuilder, JsCode
 
 
@@ -440,8 +441,7 @@ def card_grid(
         "Pair WR",
         "Actual Pair WR",
         "Expected Pair WR",
-        "Card WR",
-        "Partner WR",
+        "Card win rate",
         "Card WR in Context",
         "Partner WR in Context",
         "Stronger Card WR in Context",
@@ -781,7 +781,7 @@ def show_app(
     selection_token = (dataset_key, min_synergy_pp, selected_name)
     if st.session_state.get("last_scrolled_pair") != selection_token:
         st.session_state["last_scrolled_pair"] = selection_token
-        st.iframe("""<script>
+        components.html("""<script>
         try {
           const doc = window.parent.document;
           let attempts = 0;
@@ -793,7 +793,7 @@ def show_app(
             } else if (++attempts >= 20) clearInterval(timer);
           }, 100);
         } catch (error) { console.warn('Auto-scroll unavailable', error); }
-        </script>""", height=1)
+        </script>""", height=0)
 
 
     a, b, c = st.columns(3)
@@ -846,14 +846,13 @@ def show_app(
     detail["Model Synergy"] = detail["model_synergy"] * 100
     detail["Actual Pair WR"] = detail["context_pair_win_rate"] * 100
     detail["Expected Pair WR"] = detail["expected_pair_win_rate"] * 100
-    detail["Card WR"] = detail["card_1_context_win_rate"] * 100
-    detail["Partner WR"] = detail["card_2_context_win_rate"] * 100
+    detail["Card win rate"] = detail["card_2_context_win_rate"] * 100
     detail = detail.rename(columns={"card_name_2": "Paired Card", "color_context": "Color Context",
                                      "context_pair_game_count": "Context Pair Games"})
     columns = ["Paired Card", "Model Synergy"]
     if use_context:
         columns.append("Color Context")
-    columns += ["Actual Pair WR", "Expected Pair WR", "Card WR", "Partner WR", "Context Pair Games"]
+    columns += ["Actual Pair WR", "Expected Pair WR", "Card win rate", "Context Pair Games"]
     table = detail[columns].reset_index(drop=True).rename(columns={"Context Pair Games": "Games"})
     st.caption("Observed minus expected win rate, in percentage points. " +
                ("Each eligible color context is separate." if use_context else "Games pooled across all colors."))
